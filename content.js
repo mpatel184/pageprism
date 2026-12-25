@@ -65,6 +65,16 @@
       }
       .card { background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 8px; margin-bottom: 8px; }
       .card strong { display: block; color: #93c5fd; margin-bottom: 3px; }
+      .preview-img {
+        display: block;
+        width: 100%;
+        max-height: 160px;
+        object-fit: contain;
+        background: #0f172a;
+        border: 1px solid #334155;
+        border-radius: 6px;
+        margin-bottom: 10px;
+      }
     </style>
     <div class="bar">
       <div class="top">
@@ -152,27 +162,17 @@
 
         const text = cleanSections.map((s) => `${s.title}\n${s.text}`).join("\n\n");
 
-        let imageDataUrl = null;
-        const media = Array.from(root.querySelectorAll("img, canvas"))
+        let imageUrl = null;
+        const media = Array.from(root.querySelectorAll("img"))
             .map((el) => ({ el, rect: el.getBoundingClientRect() }))
-            .filter(({ rect }) => rect.width >= 150 && rect.height >= 100)
+            .filter(({ el, rect }) => el.src && rect.width >= 150 && rect.height >= 100)
             .sort((a, b) => b.rect.width * b.rect.height - a.rect.width * a.rect.height)[0];
 
         if (media) {
-            try {
-                const canvas = document.createElement("canvas");
-                const w = Math.min(media.rect.width, 800);
-                const h = Math.round((w / media.rect.width) * media.rect.height);
-                canvas.width = w;
-                canvas.height = h;
-                canvas.getContext("2d").drawImage(media.el, 0, 0, w, h);
-                imageDataUrl = canvas.toDataURL("image/jpeg", 0.8);
-            } catch {
-                imageDataUrl = null;
-            }
+            imageUrl = media.el.src;
         }
 
-        return { root, heading, text, sections: cleanSections, imageDataUrl };
+        return { root, heading, text, sections: cleanSections, imageUrl };
     }
 
     function ensureInPageContainer(root, lang = "en") {
@@ -206,6 +206,70 @@
         }
     }
 
+    let cancelImagePick = null;
+
+    function pickImageOnPage(root) {
+        return new Promise((resolve, reject) => {
+            const imgs = Array.from(root.querySelectorAll("img")).filter((el) => {
+                const rect = el.getBoundingClientRect();
+                return el.src && rect.width >= 100 && rect.height >= 80;
+            });
+
+            if (!imgs.length) {
+                reject(new Error("No large images found on this page."));
+                return;
+            }
+
+            const savedStyles = new Map();
+            for (const img of imgs) {
+                savedStyles.set(img, {
+                    outline: img.style.outline,
+                    outlineOffset: img.style.outlineOffset,
+                    cursor: img.style.cursor,
+                });
+                img.style.outline = "3px dashed #3b82f6";
+                img.style.outlineOffset = "3px";
+                img.style.cursor = "crosshair";
+            }
+
+            function cleanup() {
+                for (const [img, st] of savedStyles.entries()) {
+                    img.style.outline = st.outline;
+                    img.style.outlineOffset = st.outlineOffset;
+                    img.style.cursor = st.cursor;
+                }
+                document.removeEventListener("click", onDocClick, true);
+                cancelImagePick = null;
+            }
+
+            function onDocClick(e) {
+                // Let clicks inside our floating PagePrism bar work normally (e.g. Stop / Close)
+                if (host.contains(e.target)) return;
+
+                const clickedImg = imgs.find((img) => img === e.target || img.contains(e.target));
+                if (!clickedImg) return;
+
+                // Prevent Wikipedia <a> links around images from opening a new page
+                e.preventDefault();
+                e.stopPropagation();
+                cleanup();
+                const caption =
+                    clickedImg.closest("figure")?.querySelector("figcaption")?.innerText?.trim() ||
+                    clickedImg.alt ||
+                    "";
+                resolve({ src: clickedImg.src, caption });
+            }
+
+            cancelImagePick = () => {
+                cleanup();
+                reject(new DOMException("Aborted", "AbortError"));
+            };
+
+            // Use capture phase so we intercept the click before any parent <a> tag
+            document.addEventListener("click", onDocClick, true);
+        });
+    }
+
     runBtn.addEventListener("click", async () => {
         controller?.abort();
         controller = new AbortController();
@@ -229,9 +293,20 @@
             console.log("PagePrism sections:", page.sections?.length, page.sections?.map((s) => s.title));
             if (!page.text) throw new Error("No readable text found on this page.");
 
+            let selectedImageUrl = null;
+            let selectedImageCaption = "";
             let imageBlob = null;
-            if (page.imageDataUrl) {
-                imageBlob = await (await fetch(page.imageDataUrl)).blob();
+
+            if (mode === "visual") {
+                statusEl.textContent = "Click any highlighted image on the page...";
+                const picked = await pickImageOnPage(page.root);
+                selectedImageUrl = picked.src;
+                selectedImageCaption = picked.caption;
+                statusEl.textContent = "Loading selected image...";
+
+                const resp = await fetch(selectedImageUrl);
+                if (!resp.ok) throw new Error("Could not fetch the selected image.");
+                imageBlob = await resp.blob();
             }
 
             statusEl.textContent = "Running on-device AI...";
@@ -246,6 +321,7 @@
                 text: page.text,
                 sections: page.sections,
                 imageBlob,
+                imageCaption: selectedImageCaption,
                 mode,
                 signal: controller.signal,
                 onProgress: (pct) => (statusEl.textContent = `Downloading Gemini Nano: ${pct}%`),
@@ -264,7 +340,19 @@
             } else {
                 overlayEl.style.display = "block";
                 overlayEl.setAttribute("lang", res.lang || "en");
-                overlayEl.textContent = res.text;
+                overlayEl.textContent = "";
+
+                if (mode === "visual" && selectedImageUrl) {
+                    const img = document.createElement("img");
+                    img.src = selectedImageUrl;
+                    img.alt = "Analyzed page image";
+                    img.className = "preview-img";
+                    overlayEl.append(img);
+                }
+
+                const desc = document.createElement("div");
+                desc.textContent = res.text;
+                overlayEl.append(desc);
             }
         } catch (err) {
             if (err.name === "AbortError") {
@@ -278,7 +366,10 @@
         }
     });
 
-    stopBtn.addEventListener("click", () => controller?.abort());
+    stopBtn.addEventListener("click", () => {
+        cancelImagePick?.();
+        controller?.abort();
+    });
 
     restoreBtn.addEventListener("click", () => {
         if (originalBackup) {

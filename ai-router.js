@@ -142,6 +142,7 @@ export async function adaptPage({
     text,
     sections = [],
     imageBlob,
+    imageCaption = "",
     mode,
     targetLang = "en",
     signal,
@@ -268,6 +269,11 @@ export async function adaptPage({
     }
 
     // Lane D: Multimodal Visual Explanation or LanguageModel Fallback
+    if (mode === "visual") {
+        if (!imageBlob) {
+            throw new Error("No accessible chart or image found on this page.");
+        }
+    }
     const useImage = mode === "visual" && Boolean(imageBlob);
     const base = await LanguageModel.create({
         expectedInputs: useImage ? [{ type: "text" }, { type: "image" }] : [{ type: "text" }],
@@ -290,7 +296,7 @@ export async function adaptPage({
                 {
                     role: "user",
                     content: [
-                        { type: "text", value: `Article: ${heading}\n\nContext:\n${text.slice(0, 1500)}` },
+                        { type: "text", value: `Article: ${heading}\n\nImage caption: ${imageCaption}\n\nContext:\n${text.slice(0, 1500)}` },
                         { type: "image", value: imageBlob },
                     ],
                 },
@@ -298,10 +304,17 @@ export async function adaptPage({
             : text.slice(0, 3000);
 
         const result = await session.prompt(promptInput, { signal });
+        if (useImage) {
+            return {
+                text: cleanPlainText(result),
+                lang: targetLang,
+                engine: "LanguageModel (Multimodal Vision)",
+            };
+        }
         return {
             text: result,
             lang: sourceLang,
-            engine: useImage ? "LanguageModel (Multimodal)" : "LanguageModel (Fallback)",
+            engine: "LanguageModel (Fallback)",
         };
     } finally {
         session.destroy();
