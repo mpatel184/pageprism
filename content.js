@@ -175,7 +175,143 @@
         return { root, heading, text, sections: cleanSections, imageUrl };
     }
 
-    function ensureInPageContainer(root, lang = "en") {
+    function injectReaderStyles() {
+        if (document.getElementById("pageprism-reader-styles")) return;
+        const style = document.createElement("style");
+        style.id = "pageprism-reader-styles";
+        style.textContent = `
+      #pageprism-adapted-content {
+        max-width: 68ch;
+        margin: 28px auto;
+        padding: 32px 36px;
+        border-radius: 14px;
+        background: #ffffff;
+        color: #0f172a;
+        font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+        font-size: 18px;
+        line-height: 1.75;
+        text-align: left;
+        box-shadow: 0 4px 24px rgba(15, 23, 42, 0.08);
+        border: 1px solid #e2e8f0;
+      }
+      #pageprism-adapted-content h2 {
+        font-size: 1.25em;
+        font-weight: 700;
+        color: #1e3a8a;
+        margin: 1.6em 0 0.6em;
+        padding-left: 12px;
+        border-left: 4px solid #3b82f6;
+        letter-spacing: 0.02em;
+      }
+      #pageprism-adapted-content h2:first-child {
+        margin-top: 0;
+      }
+      #pageprism-adapted-content p {
+        margin: 0 0 1em;
+      }
+      #pageprism-adapted-content ul {
+        margin: 0 0 1.2em;
+        padding-left: 1.35em;
+      }
+      #pageprism-adapted-content li {
+        margin-bottom: 0.55em;
+      }
+      #pageprism-adapted-content .pp-progress {
+        display: inline-block;
+        margin-top: 12px;
+        padding: 6px 12px;
+        border-radius: 999px;
+        background: #eff6ff;
+        color: #1d4ed8;
+        font-size: 13px;
+        font-weight: 600;
+      }
+      /* Dyslexia Flow: warm low-glare background + wider letter/word/line spacing */
+      #pageprism-adapted-content.pp-flow {
+        background: #fdfbf7;
+        color: #1e293b;
+        max-width: 60ch;
+        font-family: Verdana, "Segoe UI", Arial, sans-serif;
+        font-size: 19px;
+        line-height: 1.95;
+        letter-spacing: 0.04em;
+        word-spacing: 0.14em;
+        border-color: #e7e5e4;
+      }
+      #pageprism-adapted-content.pp-flow h2 {
+        color: #1e293b;
+        border-left-color: #d97706;
+      }
+      /* ADHD Focus: tighter scannable rhythm */
+      #pageprism-adapted-content.pp-organize li {
+        margin-bottom: 0.7em;
+      }
+    `;
+        document.head.appendChild(style);
+    }
+
+    function renderFormattedContent(container, rawText) {
+        container.textContent = "";
+        const lines = rawText.split("\n");
+        let currentList = null;
+
+        const flushList = () => {
+            if (currentList) {
+                container.appendChild(currentList);
+                currentList = null;
+            }
+        };
+
+        for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line) {
+                flushList();
+                continue;
+            }
+
+            // Streaming progress pill e.g. [History (3/9)...]
+            if (/^\[.+\.\.\.\]$/.test(line)) {
+                flushList();
+                const badge = document.createElement("div");
+                badge.className = "pp-progress";
+                badge.textContent = line.slice(1, -1);
+                container.appendChild(badge);
+                continue;
+            }
+
+            // Bullet item (- or *)
+            if (/^[-*•]\s+/.test(line)) {
+                if (!currentList) currentList = document.createElement("ul");
+                const li = document.createElement("li");
+                li.textContent = line.replace(/^[-*•]\s+/, "");
+                currentList.appendChild(li);
+                continue;
+            }
+
+            // ALL-CAPS section heading (e.g. OVERVIEW, GOVERNMENT AND POLITICS)
+            if (line.length <= 60 && line === line.toUpperCase() && /[A-Z]/.test(line)) {
+                flushList();
+                const h2 = document.createElement("h2");
+                // Convert ALL CAPS to Title Case for easier reading
+                h2.textContent = line
+                    .toLowerCase()
+                    .replace(/\b\w/g, (c) => c.toUpperCase());
+                container.appendChild(h2);
+                continue;
+            }
+
+            // Standard paragraph
+            flushList();
+            const p = document.createElement("p");
+            p.textContent = line;
+            container.appendChild(p);
+        }
+
+        flushList();
+    }
+
+    function ensureInPageContainer(root, mode, lang = "en") {
+        injectReaderStyles();
         if (!originalBackup) {
             originalBackup = { root, nodes: Array.from(root.childNodes) };
         }
@@ -183,10 +319,9 @@
         if (!wrapper) {
             wrapper = document.createElement("div");
             wrapper.id = "pageprism-adapted-content";
-            wrapper.style.cssText =
-                "max-width: 72ch; margin: 24px auto; padding: 24px; line-height: 1.75; font-size: 18px; white-space: pre-wrap; font-family: system-ui, sans-serif;";
             root.replaceChildren(wrapper);
         }
+        wrapper.className = `pp-${mode}`;
         wrapper.setAttribute("lang", lang);
         return wrapper;
     }
@@ -310,7 +445,7 @@
             }
 
             statusEl.textContent = "Running on-device AI...";
-            const inPageEl = isInPageMode ? ensureInPageContainer(page.root) : null;
+            const inPageEl = isInPageMode ? ensureInPageContainer(page.root, mode) : null;
             if (inPageEl) {
                 inPageEl.textContent = "Adapting page...";
                 restoreBtn.style.display = "inline-block";
@@ -326,7 +461,7 @@
                 signal: controller.signal,
                 onProgress: (pct) => (statusEl.textContent = `Downloading Gemini Nano: ${pct}%`),
                 onDelta: (partial) => {
-                    if (inPageEl) inPageEl.textContent = partial;
+                    if (inPageEl) renderFormattedContent(inPageEl, partial);
                 },
             });
 
@@ -336,7 +471,7 @@
                 renderGlossary(res.glossary);
             } else if (isInPageMode && inPageEl) {
                 inPageEl.setAttribute("lang", res.lang || "en");
-                inPageEl.textContent = res.text;
+                renderFormattedContent(inPageEl, res.text);
             } else {
                 overlayEl.style.display = "block";
                 overlayEl.setAttribute("lang", res.lang || "en");
