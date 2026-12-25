@@ -72,6 +72,62 @@ async function summarizeRecursively(summarizer, text, signal, onDelta) {
     }
     return sections.join("\n\n");
 }
+
+function cleanPlainText(str) {
+    return str
+        .replace(/^#{1,6}\s+/gm, "") // remove literal ## headings
+        .replace(/\*\*(.*?)\*\*/g, "$1") // remove **bold** asterisks
+        .replace(/\*(.*?)\*/g, "$1") // remove *italic* asterisks
+        .trim();
+}
+
+async function rewriteSections({ sections, text, systemPrompt, signal, onProgress, onDelta }) {
+    const session = await LanguageModel.create({
+        initialPrompts: [{ role: "system", content: systemPrompt }],
+        monitor: onProgress
+            ? (m) => m.addEventListener("downloadprogress", (e) => onProgress(Math.round(e.loaded * 100)))
+            : undefined,
+    });
+
+    const targetSections =
+        sections.length > 0 ? sections : [{ title: "Article", text }];
+
+    const out = [];
+    try {
+        for (let i = 0; i < targetSections.length; i++) {
+            if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+            const { title, text: secText } = targetSections[i];
+
+            onDelta?.(
+                out.join("\n\n") + `\n\n[${title} (${i + 1}/${targetSections.length})...]`
+            );
+
+            // Keep each prompt under ~2,200 chars so Gemini Nano never hits the low-quality guardrail
+            const chunks = splitBySentences(secText, 2200);
+            const rewrittenParts = [];
+
+            for (const chunk of chunks) {
+                if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+                // Clone a fresh session per chunk so context doesn't overflow on long Wikipedia pages
+                const chunkSession = await session.clone({ signal });
+                try {
+                    const result = await chunkSession.prompt(chunk, { signal });
+                    rewrittenParts.push(cleanPlainText(result));
+                } finally {
+                    chunkSession.destroy();
+                }
+            }
+
+            out.push(`${title.toUpperCase()}\n${rewrittenParts.join("\n\n")}`);
+            onDelta?.(out.join("\n\n"));
+        }
+
+        return out.join("\n\n");
+    } finally {
+        session.destroy();
+    }
+}
+
 const MODE_PROMPTS = {
     simplify:
         "Rewrite in plain, clear language without losing important facts or technical accuracy.",
@@ -84,6 +140,7 @@ const MODE_PROMPTS = {
 export async function adaptPage({
     heading,
     text,
+    sections = [],
     imageBlob,
     mode,
     targetLang = "en",
@@ -99,7 +156,7 @@ export async function adaptPage({
     if (mode === "organize" && "Summarizer" in self) {
         const opts = {
             type: "key-points",
-            format: "markdown",
+            format: "plain-text",
             length: "long",
             sharedContext: `Article heading: ${heading}`,
             expectedInputLanguages: [sourceLang],
@@ -108,6 +165,30 @@ export async function adaptPage({
         if ((await Summarizer.availability(opts)) !== "unavailable") {
             const summarizer = await Summarizer.create({ ...opts, monitor });
             try {
+                // If we have real <h2> sections, summarize each one under its own title
+                if (sections.length > 1) {
+                    const out = [];
+                    for (let i = 0; i < sections.length; i++) {
+                        if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+                        const { title, text: secText } = sections[i];
+
+                        onDelta?.(
+                            out.join("\n\n") + `\n\n[${title} (${i + 1}/${sections.length})...]`
+                        );
+
+                        const bullets = await summarizeRecursively(
+                            summarizer,
+                            secText,
+                            signal,
+                            null
+                        );
+                        out.push(`${title.toUpperCase()}\n${bullets}`);
+                        onDelta?.(out.join("\n\n"));
+                    }
+                    return { text: out.join("\n\n"), lang: targetLang, engine: "Summarizer API (By Section)" };
+                }
+
+                // Fallback for single-section pages
                 const result = await summarizeRecursively(summarizer, text, signal, onDelta);
                 return { text: result, lang: targetLang, engine: "Summarizer API" };
             } finally {
@@ -116,23 +197,32 @@ export async function adaptPage({
         }
     }
 
-    // Lane B: Simplify / Flow -> Rewriter Adapter (with automatic LanguageModel fallback)
-    if ((mode === "simplify" || mode === "flow") && "Rewriter" in self) {
-        const opts = {
-            tone: "more-casual",
-            format: mode === "flow" ? "plain-text" : "markdown",
-            length: "as-is",
-            sharedContext: MODE_PROMPTS[mode],
-        };
-        if ((await Rewriter.availability(opts)) !== "unavailable") {
-            const rewriter = await Rewriter.create({ ...opts, monitor });
-            try {
-                const result = await rewriter.rewrite(text.slice(0, 3000), { signal });
-                return { text: result, lang: sourceLang, engine: "Rewriter API" };
-            } finally {
-                rewriter.destroy();
-            }
-        }
+    // Lane B: Simplify Complex Ideas (Full article, heading-by-heading)
+    if (mode === "simplify") {
+        const result = await rewriteSections({
+            sections,
+            text,
+            signal,
+            onProgress,
+            onDelta,
+            systemPrompt:
+                "Rewrite the text in plain, everyday English so it is easy to understand. Keep all key facts and details. Output plain text only with no Markdown symbols like # or *.",
+        });
+        return { text: result, lang: targetLang, engine: "LanguageModel (Simplify - By Section)" };
+    }
+
+    // Lane C: Dyslexia Reading Flow (Full article, heading-by-heading)
+    if (mode === "flow") {
+        const result = await rewriteSections({
+            sections,
+            text,
+            signal,
+            onProgress,
+            onDelta,
+            systemPrompt:
+                "Rewrite the text for a reader with dyslexia. Use short, single-idea sentences, active voice, and short 3-4 line paragraphs. Keep all key facts. Output plain text only with no Markdown symbols like # or *.",
+        });
+        return { text: result, lang: targetLang, engine: "LanguageModel (Dyslexia Flow - By Section)" };
     }
 
     // Lane C: Structured Glossary Cards -> LanguageModel + JSON Schema responseConstraint

@@ -1,12 +1,11 @@
 {
     "manifest_version": 3,
     "name": "PagePrism — On-Device Reading Accessibility",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "description": "Offline-first multimodal reading assistant powered by Chrome Built-in AI.",
     "permissions": [
         "activeTab",
         "scripting",
-        "sidePanel",
         "storage"
     ],
     "host_permissions": [
@@ -14,12 +13,20 @@
         "https://*/*"
     ],
     "action": {
-        "default_title": "Open PagePrism"
-    },
-    "side_panel": {
-        "default_path": "sidepanel.html"
+        "default_title": "Toggle PagePrism"
     },
     "background": {
         "service_worker": "background.js"
-    }
+    },
+    "web_accessible_resources": [
+        {
+            "resources": [
+                "ai-router.js"
+            ],
+            "matches": [
+                "http://*/*",
+                "https://*/*"
+            ]
+        }
+    ]
 }
