@@ -12,8 +12,14 @@
         "http://*/*",
         "https://*/*"
     ],
+    "icons": {
+        "16": "icon.png",
+        "48": "icon.png",
+        "128": "icon.png"
+    },
     "action": {
-        "default_title": "Toggle PagePrism"
+        "default_icon": "icon.png",
+        "default_title": "PagePrism"
     },
     "background": {
         "service_worker": "background.js"
